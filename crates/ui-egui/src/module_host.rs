@@ -26,6 +26,9 @@ pub(super) struct DesktopState {
     frame: u64,
     /// Frame number and document session that produced the snapshot.
     painted: Option<(u64, u64)>,
+    navigation_painted: Option<(u64, u64)>,
+    navigation: Option<Arc<Described>>,
+    navigation_menu: Option<String>,
     notices_painted: Option<(u64, u64)>,
     notices_home: bool,
     overlay_painted: Option<(u64, u64)>,
@@ -99,6 +102,15 @@ impl Host for DesktopHost<'_> {
 
     fn apply_effects(&mut self, effects: &[(ModuleId, Effect)]) {
         for (module, effect) in effects {
+            if module.as_str() == "navigation"
+                && let Effect::OpenMenu { target, .. } = effect
+                && let Some(slot) = target.as_str().strip_prefix("navigation/")
+                && !slot.contains('/')
+                && slot != "context"
+            {
+                self.state.navigation_menu = Some(slot.to_owned());
+                self.ctx.request_repaint();
+            }
             if module.as_str() == "catalog"
                 && let Effect::OpenMenu { target, context } = effect
                 && let Some(children) = context.get("children")
@@ -200,15 +212,43 @@ impl SolveApp {
         use crate::ui_intent::{Act, Intent, Phase};
         let Some(module) = self.ribbon_catalog(ctx) else { return };
         let intent = Intent { node: node.clone(), instance: module.instance.clone(), act: Act::Activate, phase: Phase::Commit };
+        self.dispatch_placed_intent(ctx, &module, intent, rect);
+    }
+
+    pub(crate) fn navigation_placement(&mut self, ctx: &egui::Context) -> Option<Arc<Described>> {
+        let module = self.ui_runtime.placement(self, "navigation", self.module_presentation.navigation.as_ref())?;
+        self.module_presentation.navigation = Some(module.clone());
+        self.module_presentation.navigation_painted = Some((ctx.cumulative_frame_nr(), self.session.uid));
+        Some(module)
+    }
+
+    pub(crate) fn take_navigation_menu(&mut self) -> Option<String> {
+        self.module_presentation.navigation_menu.take()
+    }
+
+    pub(crate) fn navigation_menu_opened(&mut self, slot: &str) {
+        // This viewport already painted the popup in the click frame. Another
+        // viewport painting later must not replay its open effect.
+        self.module_presentation.navigation_menu.take_if(|pending| pending == slot);
+    }
+
+    pub(crate) fn dispatch_placed_intent(
+        &mut self,
+        ctx: &egui::Context,
+        module: &Described,
+        intent: crate::ui_intent::Intent,
+        rect: Option<egui::Rect>,
+    ) {
+        let node = intent.node.clone();
         if let Err(error) = self.ui_runtime.post().post(intent) {
-            log::warn!("Ribbon input for {node}: {error}");
+            log::warn!("Desktop input for {node}: {error}");
             return;
         }
         let mut rt = std::mem::take(&mut self.ui_runtime);
         let mut host = DesktopHost { ui: None, ctx, state: std::mem::take(&mut self.module_presentation), presented: false, status_rect: None };
         self.module_presentation.catalog_opener = rect.map(|r| (node.clone(), r));
         self.notice_frame.ctx = Some(ctx.clone());
-        let mut report = rt.dispatch_placement(self, &module, &mut host);
+        let mut report = rt.dispatch_placement(self, module, &mut host);
         self.notice_frame.ctx = None;
         self.ui_runtime = rt;
         self.module_presentation = host.state;
@@ -251,12 +291,14 @@ impl SolveApp {
         let search_shown = |id: &ModuleId| id.as_str() == "search" && !self.home.open && painted(state.search_painted);
         let menu_shown = window_visible
             && (self.native_file_menu || self.help.menu || ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("sc_file_menu")) == Some(true)));
+        let navigation_shown =
+            |id: &ModuleId| id.as_str() == "navigation" && self.ui.show_navigation_bar && !self.home.open && painted(state.navigation_painted);
         let viewport_shown = |id: &ModuleId| match id.as_str() {
             "viewport_overlay" => !self.home.open && painted(state.overlay_painted),
             "notices" => self.home.open == state.notices_home && painted(state.notices_painted),
             _ => false,
         };
-        let shown = |id: &ModuleId| search_shown(id) || viewport_shown(id) || (id.as_str() == "app_menu" && menu_shown);
+        let shown = |id: &ModuleId| search_shown(id) || navigation_shown(id) || viewport_shown(id) || (id.as_str() == "app_menu" && menu_shown);
         let search = state.search.iter().filter(|m| selected(&m.module) && search_shown(&m.module));
         // The selection filter is shown while one of its menus (ribbon or navigation bar) is on screen.
         let filter_shown = painted(state.painted) && !self.home.open && !solidcraft_ui_registry::handles("intent:selection_filter/").is_empty();
